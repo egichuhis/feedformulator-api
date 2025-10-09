@@ -15,7 +15,7 @@ A FastAPI-based service for optimizing feed formulations using linear programmin
 - `GET /` - Root endpoint with health status
 - `GET /health` - Health check endpoint for monitoring
 - `GET /docs` - Interactive API documentation (Swagger UI)
-- `POST /optimize` - Optimize feed formulation (requires 3 files)
+- `POST /optimize` - Optimize feed formulation with multiple strategies (requires 3 files + strategy parameter)
 - `POST /debug-sheets` - Debug Excel file parsing (requires 3 files)
 - `POST /analyze-constraints` - Analyze constraints for potential infeasibility issues
 - `POST /optimize-relaxed` - Optimize with relaxed constraints (handles infeasible solutions)
@@ -77,17 +77,32 @@ Excel file with columns:
 
 **Note:** The nutrient matrix file is now mandatory. The optimizer will apply nutrient constraints from the requirements file, enabling full nutrient optimization.
 
-## Optimization Logic
+## Optimization Strategies
 
-The API performs linear programming optimization to:
-1. Minimize total cost
-2. Meet nutrient requirements (nutrient matrix is mandatory)
-3. Ensure the total mixture equals 100%
+The API supports multiple formulation strategies for different use cases:
 
-### Optimization Modes
+### 🧪 Strategy 1: Least Cost – High Quality (`least_cost`)
+- **Goal**: Minimize cost while meeting ALL nutrient constraints strictly
+- **Use Case**: Standard feed formulation where quality is non-negotiable
+- **Behavior**: Fails if any constraint cannot be met
+- **Error Message**: "No feasible solution found with current constraints. Consider relaxing limits or reviewing nutrient matrix."
 
-- **Full Optimization**: Both cost and nutrient constraints are applied (default mode)
-- **Partial Optimization**: When nutrient matrix is provided but no matching constraints are found
+### ⚖️ Strategy 2: Balanced Cost vs Nutrient Score (`balanced`)
+- **Goal**: Balance cost minimization with nutrient requirement satisfaction
+- **Use Case**: When some nutrient flexibility is acceptable for cost savings
+- **Behavior**: Allows small deviations from constraints with penalties
+- **Features**: Weighted objective function (70% cost, 30% nutrient penalties)
+
+### 🚀 Strategy 3: Maximize Nutrient Density Within Budget (`nutrient_max`)
+- **Goal**: Maximize nutrient coverage within a fixed cost budget
+- **Use Case**: Premium feeds or performance-focused formulations
+- **Behavior**: Relaxes constraints by 10% and maximizes nutrient density
+- **Requires**: `budget_limit` parameter (e.g., 30 KES/kg)
+
+### Strategy Parameters
+
+- **`strategy`**: Choose from `"least_cost"`, `"balanced"`, or `"nutrient_max"`
+- **`budget_limit`**: Required for `nutrient_max` strategy (cost ceiling in same units as ingredient costs)
 
 ## Error Handling
 

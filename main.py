@@ -290,7 +290,9 @@ async def analyze_constraints(
 async def optimize_feed(
     ingredients: UploadFile = File(...), 
     requirements: UploadFile = File(...),
-    nutrient_matrix: UploadFile = File(...)
+    nutrient_matrix: UploadFile = File(...),
+    strategy: str = "least_cost",
+    budget_limit: float = None
 ):
     try:
         # Validate file types
@@ -301,10 +303,24 @@ async def optimize_feed(
         if not nutrient_matrix.filename.endswith(('.xlsx', '.xls')):
             raise HTTPException(status_code=400, detail="Nutrient matrix file must be an Excel file (.xlsx or .xls)")
         
+        # Validate strategy parameter
+        valid_strategies = ["least_cost", "balanced", "nutrient_max"]
+        if strategy not in valid_strategies:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"Invalid strategy '{strategy}'. Must be one of: {', '.join(valid_strategies)}"
+            )
+        
+        # Validate budget_limit for nutrient_max strategy
+        if strategy == "nutrient_max" and budget_limit is None:
+            raise HTTPException(
+                status_code=400,
+                detail="budget_limit is required for 'nutrient_max' strategy"
+            )
+        
         nutrient_optimization_enabled = True  # Always enabled since nutrient_matrix is now mandatory
-        logger.info(f"Processing files: {ingredients.filename}, {requirements.filename}" + 
-                    (f", {nutrient_matrix.filename}" if nutrient_matrix else "") + 
-                    f" (Nutrient optimization: {'enabled' if nutrient_optimization_enabled else 'disabled'})")
+        logger.info(f"Processing files with strategy '{strategy}': {ingredients.filename}, {requirements.filename}, {nutrient_matrix.filename}" + 
+                   (f" (Budget limit: {budget_limit})" if budget_limit else ""))
         
         # Read ingredients file - try multiple approaches
         try:
@@ -459,51 +475,46 @@ async def optimize_feed(
                 except (ValueError, TypeError):
                     pass
 
-        # Create optimization model
-        model = pulp.LpProblem("LeastCostFeedFormulation", pulp.LpMinimize)
+        # Create optimization model based on strategy
+        model_name = f"FeedFormulation_{strategy.replace('_', '').title()}"
+        model = pulp.LpProblem(model_name, pulp.LpMinimize)
         x = {i: pulp.LpVariable(i, lowBound=0) for i in ingredients}
         
-        # Objective: minimize cost
-        model += pulp.lpSum([costs[i] * x[i] for i in ingredients])
+        # Initialize constraint tracking
+        constraint_tracking = {
+            "total_constraints": 0,
+            "constraints_met": 0,
+            "constraints_relaxed": 0,
+            "constraints_failed": 0,
+            "constraint_details": []
+        }
         
-        # Constraint: total must equal 1 (100%)
+        # Base constraint: total must equal 1 (100%)
         model += pulp.lpSum([x[i] for i in ingredients]) == 1
-
-        # Add nutrient constraints (now always applied since nutrient matrix is mandatory)
-        nutrient_constraints_applied = 0
-        if nutrients_list and any(ingredient_nutrients.values()):
-            for nutrient_req in nutrients_list:
-                nutrient_name = nutrient_req['nutrient']
-                req_type = nutrient_req['type']
-                req_value = nutrient_req['value']
-                
-                # Find matching nutrient columns in ingredient data
-                matching_nutrient_column = None
-                for col in ingredient_nutrients.get(ingredients[0], {}).keys():
-                    # Try to match nutrient names (case-insensitive, flexible matching)
-                    if (nutrient_name.lower() in col.lower() or 
-                        col.lower() in nutrient_name.lower() or
-                        any(keyword in col.lower() for keyword in nutrient_name.lower().split())):
-                        matching_nutrient_column = col
-                        break
-                
-                if matching_nutrient_column:
-                    # Create constraint for this nutrient
-                    nutrient_sum = pulp.lpSum([
-                        ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
-                        for ing in ingredients
-                    ])
-                    
-                    if req_type == "min":
-                        model += nutrient_sum >= req_value
-                        nutrient_constraints_applied += 1
-                    elif req_type == "max":
-                        model += nutrient_sum <= req_value
-                        nutrient_constraints_applied += 1
-                    
-                    logger.info(f"Applied {req_type} constraint for {nutrient_name} (matched to {matching_nutrient_column}): {req_value}")
+        constraint_tracking["total_constraints"] += 1
         
-        optimization_type = "cost and nutrient" if nutrient_constraints_applied > 0 else "cost only"
+        # Strategy-specific optimization
+        if strategy == "least_cost":
+            # Version 1: Least Cost – High Quality
+            model += pulp.lpSum([costs[i] * x[i] for i in ingredients])
+            optimization_result = _apply_least_cost_strategy(
+                model, x, ingredients, costs, nutrients_list, ingredient_nutrients, 
+                constraint_tracking, logger
+            )
+            
+        elif strategy == "balanced":
+            # Version 2: Balanced Cost vs Nutrient Score
+            optimization_result = _apply_balanced_strategy(
+                model, x, ingredients, costs, nutrients_list, ingredient_nutrients,
+                constraint_tracking, logger
+            )
+            
+        elif strategy == "nutrient_max":
+            # Version 3: Maximize Nutrient Density Within Budget
+            optimization_result = _apply_nutrient_max_strategy(
+                model, x, ingredients, costs, nutrients_list, ingredient_nutrients,
+                budget_limit, constraint_tracking, logger
+            )
 
         model.solve()
 
@@ -533,9 +544,11 @@ async def optimize_feed(
                 # Try to provide more debugging information
                 error_detail["debug_info"] = {
                     "total_ingredients": len(ingredients),
-                    "nutrient_constraints_applied": nutrient_constraints_applied,
+                    "nutrient_constraints_applied": constraint_tracking["total_constraints"],
                     "nutrient_requirements_found": len(nutrients_list) if nutrients_list else 0,
-                    "ingredients_with_nutrient_data": len([ing for ing in ingredients if ingredient_nutrients.get(ing, {})])
+                    "ingredients_with_nutrient_data": len([ing for ing in ingredients if ingredient_nutrients.get(ing, {})]),
+                    "strategy": strategy,
+                    "constraint_tracking": constraint_tracking
                 }
             
             raise HTTPException(
@@ -560,21 +573,27 @@ async def optimize_feed(
         # Create a summary of the optimization
         result = {
             "status": pulp.LpStatus[model.status],
+            "strategy": strategy,
             "mix": mix,
             "cost_per_kg": total_cost,
-            "optimization_type": optimization_type,
-            "nutrient_constraints_applied": nutrient_constraints_applied,
             "ingredients_used": len([i for i in ingredients if mix.get(i, 0) > 0]),
-            "total_ingredients": len(ingredients)
+            "total_ingredients": len(ingredients),
+            "constraint_summary": constraint_tracking
         }
         
-        # Add appropriate message based on optimization type
-        if nutrient_constraints_applied > 0:
-            result["message"] = f"Full optimization completed with {nutrient_constraints_applied} nutrient constraints applied."
-            result["nutrient_optimization"] = "enabled"
-        else:
-            result["message"] = "Cost optimization completed. Nutrient matrix provided but no matching nutrient constraints were applied."
-            result["nutrient_optimization"] = "partial"
+        # Add strategy-specific message and results
+        if strategy == "least_cost":
+            result["message"] = f"Least Cost optimization completed. Cost: {total_cost} per kg"
+            if constraint_tracking["constraints_met"] > 0:
+                result["message"] += f" with {constraint_tracking['constraints_met']} nutrient constraints met."
+        elif strategy == "balanced":
+            result["message"] = f"Balanced optimization completed. Cost: {total_cost} per kg"
+            result["nutrient_score"] = optimization_result.get("nutrient_score", 0)
+            result["balance_ratio"] = optimization_result.get("balance_ratio", 0)
+        elif strategy == "nutrient_max":
+            result["message"] = f"Nutrient maximization completed within budget of {budget_limit}. Cost: {total_cost} per kg"
+            result["nutrient_density"] = optimization_result.get("nutrient_density", 0)
+            result["budget_utilization"] = (total_cost / budget_limit) * 100
         
         # Add nutrient requirements info
         if nutrients_list:
@@ -605,3 +624,251 @@ async def optimize_feed(
     except Exception as e:
         logger.error(f"Error in optimize_feed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+# Strategy implementation functions
+
+def _apply_least_cost_strategy(model, x, ingredients, costs, nutrients_list, ingredient_nutrients, constraint_tracking, logger):
+    """Version 1: Least Cost – High Quality - Prioritize minimizing cost while meeting all nutrient constraints."""
+    logger.info("Applying Least Cost – High Quality strategy")
+    
+    # Add all nutrient constraints strictly
+    for nutrient_req in nutrients_list:
+        nutrient_name = nutrient_req['nutrient']
+        req_type = nutrient_req['type']
+        req_value = nutrient_req['value']
+        
+        # Find matching nutrient column
+        matching_nutrient_column = _find_matching_nutrient_column(nutrient_name, ingredient_nutrients, ingredients)
+        
+        if matching_nutrient_column:
+            nutrient_sum = pulp.lpSum([
+                ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
+                for ing in ingredients
+            ])
+            
+            constraint_tracking["total_constraints"] += 1
+            
+            if req_type == "min":
+                model += nutrient_sum >= req_value
+                constraint_tracking["constraint_details"].append({
+                    "type": "nutrient_minimum",
+                    "nutrient": nutrient_name,
+                    "value": req_value,
+                    "status": "applied"
+                })
+            elif req_type == "max":
+                model += nutrient_sum <= req_value
+                constraint_tracking["constraint_details"].append({
+                    "type": "nutrient_maximum", 
+                    "nutrient": nutrient_name,
+                    "value": req_value,
+                    "status": "applied"
+                })
+            
+            logger.info(f"Applied {req_type} constraint for {nutrient_name}: {req_value}")
+    
+    return {"strategy": "least_cost"}
+
+def _apply_balanced_strategy(model, x, ingredients, costs, nutrients_list, ingredient_nutrients, constraint_tracking, logger):
+    """Version 2: Balanced Cost vs Nutrient Score - Use weighted objective with deviation penalties."""
+    logger.info("Applying Balanced Cost vs Nutrient Score strategy")
+    
+    # Weight factors
+    cost_weight = 0.7
+    nutrient_penalty_weight = 0.3
+    
+    # Create deviation variables for nutrient constraints
+    deviation_vars = {}
+    nutrient_score = 0
+    
+    for nutrient_req in nutrients_list:
+        nutrient_name = nutrient_req['nutrient']
+        req_type = nutrient_req['type']
+        req_value = nutrient_req['value']
+        
+        matching_nutrient_column = _find_matching_nutrient_column(nutrient_name, ingredient_nutrients, ingredients)
+        
+        if matching_nutrient_column:
+            nutrient_sum = pulp.lpSum([
+                ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
+                for ing in ingredients
+            ])
+            
+            # Create deviation variables
+            pos_dev = pulp.LpVariable(f"pos_dev_{nutrient_name}", lowBound=0)
+            neg_dev = pulp.LpVariable(f"neg_dev_{nutrient_name}", lowBound=0)
+            deviation_vars[nutrient_name] = {"pos": pos_dev, "neg": neg_dev}
+            
+            constraint_tracking["total_constraints"] += 1
+            
+            if req_type == "min":
+                # nutrient_sum + neg_dev >= req_value
+                model += nutrient_sum + neg_dev >= req_value
+                # nutrient_sum = req_value + pos_dev - neg_dev
+                model += nutrient_sum == req_value + pos_dev - neg_dev
+            elif req_type == "max":
+                # nutrient_sum <= req_value + pos_dev
+                model += nutrient_sum <= req_value + pos_dev
+                # nutrient_sum = req_value - neg_dev + pos_dev
+                model += nutrient_sum == req_value - neg_dev + pos_dev
+            
+            # Add to nutrient score (penalize deviations)
+            nutrient_score += (pos_dev + neg_dev) * (1.0 / req_value if req_value > 0 else 1.0)
+            
+            constraint_tracking["constraint_details"].append({
+                "type": f"nutrient_{req_type}_balanced",
+                "nutrient": nutrient_name,
+                "value": req_value,
+                "status": "applied_with_deviation"
+            })
+    
+    # Combined objective: minimize cost + nutrient deviation penalty
+    model += pulp.lpSum([costs[i] * x[i] for i in ingredients]) * cost_weight + nutrient_score * nutrient_penalty_weight
+    
+    return {
+        "strategy": "balanced",
+        "nutrient_score": nutrient_score,
+        "balance_ratio": cost_weight / nutrient_penalty_weight
+    }
+
+def _apply_nutrient_max_strategy(model, x, ingredients, costs, nutrients_list, ingredient_nutrients, budget_limit, constraint_tracking, logger):
+    """Version 3: Maximize Nutrient Density Within Budget - Fix cost ceiling and maximize nutrient coverage."""
+    logger.info(f"Applying Nutrient Maximization strategy with budget limit: {budget_limit}")
+    
+    # Budget constraint
+    model += pulp.lpSum([costs[i] * x[i] for i in ingredients]) <= budget_limit
+    constraint_tracking["total_constraints"] += 1
+    constraint_tracking["constraint_details"].append({
+        "type": "budget_limit",
+        "value": budget_limit,
+        "status": "applied"
+    })
+    
+    # Maximize nutrient density (weighted sum of nutrients)
+    nutrient_density = 0
+    
+    for nutrient_req in nutrients_list:
+        nutrient_name = nutrient_req['nutrient']
+        req_type = nutrient_req['type']
+        req_value = nutrient_req['value']
+        
+        matching_nutrient_column = _find_matching_nutrient_column(nutrient_name, ingredient_nutrients, ingredients)
+        
+        if matching_nutrient_column:
+            nutrient_sum = pulp.lpSum([
+                ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
+                for ing in ingredients
+            ])
+            
+            # Add to nutrient density (weight by requirement value)
+            weight = 1.0 / req_value if req_value > 0 else 1.0
+            nutrient_density += nutrient_sum * weight
+            
+            # Add soft constraints (allow deviations but prefer meeting requirements)
+            if req_type == "min":
+                # Prefer to meet minimum, but allow some deviation
+                relaxed_min = req_value * 0.9  # 10% relaxation
+                model += nutrient_sum >= relaxed_min
+                constraint_tracking["constraint_details"].append({
+                    "type": "nutrient_minimum_relaxed",
+                    "nutrient": nutrient_name,
+                    "original_value": req_value,
+                    "relaxed_value": relaxed_min,
+                    "status": "relaxed"
+                })
+            elif req_type == "max":
+                # Allow some exceedance but prefer staying within limits
+                relaxed_max = req_value * 1.1  # 10% relaxation
+                model += nutrient_sum <= relaxed_max
+                constraint_tracking["constraint_details"].append({
+                    "type": "nutrient_maximum_relaxed",
+                    "nutrient": nutrient_name,
+                    "original_value": req_value,
+                    "relaxed_value": relaxed_max,
+                    "status": "relaxed"
+                })
+            
+            constraint_tracking["total_constraints"] += 1
+    
+    # Objective: maximize nutrient density (minimize negative)
+    model += -nutrient_density
+    
+    return {
+        "strategy": "nutrient_max",
+        "nutrient_density": nutrient_density
+    }
+
+def _find_matching_nutrient_column(nutrient_name, ingredient_nutrients, ingredients):
+    """Find matching nutrient column in ingredient data."""
+    if not ingredients or not ingredient_nutrients.get(ingredients[0]):
+        return None
+        
+    for col in ingredient_nutrients.get(ingredients[0], {}).keys():
+        # Try to match nutrient names (case-insensitive, flexible matching)
+        if (nutrient_name.lower() in col.lower() or 
+            col.lower() in nutrient_name.lower() or
+            any(keyword in col.lower() for keyword in nutrient_name.lower().split())):
+            return col
+    return None
+
+def _generate_optimization_error(status, strategy, constraint_tracking, nutrients_list, ingredients, ingredient_nutrients, budget_limit):
+    """Generate detailed error information for optimization failures."""
+    error_detail = {
+        "status": pulp.LpStatus[status],
+        "strategy": strategy,
+        "message": f"Optimization failed with strategy '{strategy}' and status: {pulp.LpStatus[status]}"
+    }
+    
+    if status == pulp.LpStatusInfeasible:
+        error_detail["possible_causes"] = [
+            "Constraints are too restrictive - no solution exists that satisfies all requirements",
+            "Nutrient requirements may be conflicting or impossible to achieve with available ingredients",
+            "Minimum nutrient levels may be set too high for the available ingredient composition",
+            "Maximum nutrient levels may be set too low for the available ingredient composition",
+            "Budget limit may be too low for nutrient requirements" if strategy == "nutrient_max" else "Ingredient costs may be preventing a feasible solution"
+        ]
+        
+        strategy_specific_suggestions = {
+            "least_cost": [
+                "Try the 'balanced' strategy to allow small nutrient deviations",
+                "Review and relax some nutrient constraints",
+                "Check if minimum nutrient levels are achievable"
+            ],
+            "balanced": [
+                "Try the 'nutrient_max' strategy with a higher budget limit",
+                "Adjust the balance between cost and nutrient requirements",
+                "Review nutrient constraint values"
+            ],
+            "nutrient_max": [
+                "Increase the budget limit",
+                "Try the 'balanced' strategy instead",
+                "Review nutrient requirements for feasibility"
+            ]
+        }
+        
+        error_detail["suggestions"] = strategy_specific_suggestions.get(strategy, [
+            "Review nutrient requirements - some may be too strict",
+            "Check if minimum nutrient levels are achievable with available ingredients",
+            "Consider relaxing some maximum nutrient constraints",
+            "Verify ingredient nutrient composition data is accurate"
+        ])
+        
+        # Enhanced debugging information
+        error_detail["debug_info"] = {
+            "total_ingredients": len(ingredients),
+            "nutrient_constraints_applied": constraint_tracking["total_constraints"],
+            "nutrient_requirements_found": len(nutrients_list) if nutrients_list else 0,
+            "ingredients_with_nutrient_data": len([ing for ing in ingredients if ingredient_nutrients.get(ing, {})]),
+            "constraint_tracking": constraint_tracking,
+            "budget_limit": budget_limit if strategy == "nutrient_max" else None
+        }
+        
+        # Strategy-specific helpful message
+        if strategy == "least_cost":
+            error_detail["helpful_message"] = "No feasible solution found with current constraints. Consider relaxing limits or reviewing nutrient matrix."
+        elif strategy == "balanced":
+            error_detail["helpful_message"] = "Balanced optimization failed. Try adjusting the balance between cost and nutrient requirements."
+        elif strategy == "nutrient_max":
+            error_detail["helpful_message"] = f"Nutrient maximization failed within budget of {budget_limit}. Try increasing the budget or relaxing nutrient requirements."
+    
+    return error_detail
