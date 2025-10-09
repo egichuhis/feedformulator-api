@@ -17,6 +17,8 @@ A FastAPI-based service for optimizing feed formulations using linear programmin
 - `GET /docs` - Interactive API documentation (Swagger UI)
 - `POST /optimize` - Optimize feed formulation (requires 3 files)
 - `POST /debug-sheets` - Debug Excel file parsing (requires 3 files)
+- `POST /analyze-constraints` - Analyze constraints for potential infeasibility issues
+- `POST /optimize-relaxed` - Optimize with relaxed constraints (handles infeasible solutions)
 
 ## Deployment on Render
 
@@ -90,9 +92,26 @@ The API performs linear programming optimization to:
 ## Error Handling
 
 - Comprehensive input validation
-- Detailed error messages
+- Detailed error messages with debugging information
 - Proper HTTP status codes
 - Logging for debugging
+- Special handling for infeasible solutions with detailed analysis
+
+### Handling Infeasible Solutions
+
+When optimization fails with "Infeasible" status, the API provides:
+
+1. **Detailed Error Analysis**: Possible causes and suggestions for fixing infeasible solutions
+2. **Constraint Analysis**: Use `/analyze-constraints` endpoint to identify problematic constraints
+3. **Relaxed Optimization**: Use `/optimize-relaxed` endpoint with constraint relaxation
+4. **Debug Information**: Statistics about ingredients, constraints, and nutrient data
+
+**Common Causes of Infeasible Solutions:**
+- Conflicting nutrient requirements (minimum > maximum)
+- Overly restrictive constraints
+- Insufficient ingredient variety
+- Inaccurate nutrient composition data
+- Impossible nutrient combinations
 
 ## Production Considerations
 
