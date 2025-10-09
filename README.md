@@ -1,85 +1,57 @@
 # Feed Formulator API
 
-A FastAPI-based service for optimizing feed formulations using linear programming.
+A FastAPI-based service for optimizing animal feed formulations using linear programming. The API supports multiple optimization strategies and provides comprehensive error handling and debugging tools.
 
 ## Features
 
-- Excel file upload and processing
-- Feed optimization using linear programming (PuLP)
-- Cost minimization
-- Nutrient constraint handling (when composition data is available)
-- RESTful API with automatic documentation
+- **Multiple Optimization Strategies**: Least cost, balanced cost-nutrient, and nutrient maximization
+- **Excel File Processing**: Handles ingredients, requirements, and nutrient matrix files
+- **Comprehensive Error Handling**: Detailed diagnostics for infeasible solutions
+- **Modular Architecture**: Clean, scalable codebase with separation of concerns
+- **RESTful API**: Auto-generated documentation and multiple endpoint versions
+
+## Quick Start
+
+### Installation
+
+```bash
+# Clone the repository
+git clone <repository-url>
+cd feed-formulator-api
+
+# Create virtual environment
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Run the application
+uvicorn main:app --reload
+```
+
+The API will be available at `http://localhost:8000` with interactive documentation at `http://localhost:8000/docs`.
 
 ## API Endpoints
 
+### Legacy Endpoints (Backward Compatible)
 - `GET /` - Root endpoint with health status
 - `GET /health` - Health check endpoint for monitoring
 - `GET /docs` - Interactive API documentation (Swagger UI)
-- `POST /optimize` - Optimize feed formulation with multiple strategies (requires 3 files + strategy parameter)
-- `POST /debug-sheets` - Debug Excel file parsing (requires 3 files)
+- `POST /optimize` - Optimize feed formulation with multiple strategies
+- `POST /debug-sheets` - Debug Excel file parsing
 - `POST /analyze-constraints` - Analyze constraints for potential infeasibility issues
-- `POST /optimize-relaxed` - Optimize with relaxed constraints (handles infeasible solutions)
+- `POST /optimize-relaxed` - Optimize with relaxed constraints
 
-## Deployment on Render
-
-### Option 1: Using render.yaml (Recommended)
-
-1. Push your code to a Git repository (GitHub, GitLab, etc.)
-2. Connect your repository to Render
-3. Render will automatically detect the `render.yaml` file and deploy your service
-
-### Option 2: Manual Setup
-
-1. Create a new Web Service on Render
-2. Connect your Git repository
-3. Configure the service:
-   - **Build Command**: `pip install -r requirements.txt`
-   - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-   - **Health Check Path**: `/health`
-
-## Environment Variables
-
-- `ENVIRONMENT` - Set to "production" to disable API docs in production
-- `ALLOWED_ORIGINS` - Comma-separated list of allowed CORS origins (default: "*")
-- `PORT` - Port number (automatically set by Render)
-
-## Local Development
-
-1. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-2. Run the development server:
-   ```bash
-   uvicorn main:app --reload
-   ```
-
-3. Access the API documentation at `http://localhost:8000/docs`
-
-## File Format Requirements
-
-### Ingredients File (Required)
-Excel file with columns:
-- Raw Material names (in 'Unnamed: 0' column)
-- Cost per unit (in 'Unnamed: 4' column)
-
-### Requirements File (Required)
-Excel file with columns:
-- Nutrient/Parameter names
-- Minimum/Recommended values
-- Maximum/Upper values
-
-### Nutrient Matrix File (Required)
-Excel file with columns:
-- Ingredient names
-- Nutrient composition data (e.g., Protein (%), Fiber (%), Calcium (%), etc.)
-
-**Note:** The nutrient matrix file is now mandatory. The optimizer will apply nutrient constraints from the requirements file, enabling full nutrient optimization.
+### New API Endpoints (`/api/v1/`)
+- `GET /api/v1/` - Root endpoint with health status
+- `GET /api/v1/health` - Health check endpoint for monitoring
+- `POST /api/v1/optimize` - Optimize feed formulation with enhanced features
+- `POST /api/v1/debug-sheets` - Debug Excel file parsing
+- `POST /api/v1/analyze-constraints` - Analyze constraints for potential infeasibility issues
+- `POST /api/v1/optimize-relaxed` - Optimize with relaxed constraints
 
 ## Optimization Strategies
-
-The API supports multiple formulation strategies for different use cases:
 
 ### 🧪 Strategy 1: Least Cost – High Quality (`least_cost`)
 - **Goal**: Minimize cost while meeting ALL nutrient constraints strictly
@@ -99,18 +71,85 @@ The API supports multiple formulation strategies for different use cases:
 - **Behavior**: Relaxes constraints by 10% and maximizes nutrient density
 - **Requires**: `budget_limit` parameter (e.g., 30 KES/kg)
 
-### Strategy Parameters
+## File Format Requirements
 
-- **`strategy`**: Choose from `"least_cost"`, `"balanced"`, or `"nutrient_max"`
-- **`budget_limit`**: Required for `nutrient_max` strategy (cost ceiling in same units as ingredient costs)
+### Ingredients File
+Excel file with columns:
+- Raw Material names
+- Cost information
+- Any other ingredient-specific data
+
+### Requirements File
+Excel file with columns:
+- Nutrient/Parameter names
+- Minimum/Recommended values
+- Maximum/Upper values
+
+### Nutrient Matrix File (Required)
+Excel file with columns:
+- Ingredient names
+- Nutrient composition data (e.g., Protein (%), Fiber (%), Calcium (%), etc.)
+
+## Usage Examples
+
+### Basic Optimization (Least Cost)
+```bash
+curl -X POST "http://localhost:8000/optimize" \
+  -F "ingredients=@ingredients.xlsx" \
+  -F "requirements=@requirements.xlsx" \
+  -F "nutrient_matrix=@nutrient_matrix.xlsx" \
+  -F "strategy=least_cost"
+```
+
+### Balanced Optimization
+```bash
+curl -X POST "http://localhost:8000/optimize" \
+  -F "ingredients=@ingredients.xlsx" \
+  -F "requirements=@requirements.xlsx" \
+  -F "nutrient_matrix=@nutrient_matrix.xlsx" \
+  -F "strategy=balanced"
+```
+
+### Nutrient Maximization with Budget
+```bash
+curl -X POST "http://localhost:8000/optimize" \
+  -F "ingredients=@ingredients.xlsx" \
+  -F "requirements=@requirements.xlsx" \
+  -F "nutrient_matrix=@nutrient_matrix.xlsx" \
+  -F "strategy=nutrient_max" \
+  -F "budget_limit=30.0"
+```
+
+## Project Architecture
+
+The application follows a **layered architecture** pattern with clear separation of concerns:
+
+```
+app/
+├── api/                    # API layer (routers and endpoints)
+│   ├── health.py          # Health check endpoints
+│   ├── optimization.py    # Optimization endpoints  
+│   └── debug.py           # Debug and analysis endpoints
+├── core/                  # Configuration and setup
+│   ├── config.py          # Application settings
+│   └── logging_config.py  # Logging configuration
+├── models/                # Data models and schemas
+│   └── schemas.py         # Pydantic models
+├── services/              # Business logic
+│   └── optimization_service.py  # Optimization algorithms
+└── utils/                 # Utility functions
+    └── file_parser.py     # Excel file parsing
+```
+
+### Key Design Principles
+
+1. **Separation of Concerns**: Each layer has a single, well-defined responsibility
+2. **Modularity**: Each module can be developed, tested, and maintained independently
+3. **Scalability**: Easy to add new optimization strategies and API endpoints
+4. **Maintainability**: Clear code organization with comprehensive error handling
+5. **Backward Compatibility**: Legacy endpoints maintained for existing integrations
 
 ## Error Handling
-
-- Comprehensive input validation
-- Detailed error messages with debugging information
-- Proper HTTP status codes
-- Logging for debugging
-- Special handling for infeasible solutions with detailed analysis
 
 ### Handling Infeasible Solutions
 
@@ -128,9 +167,69 @@ When optimization fails with "Infeasible" status, the API provides:
 - Inaccurate nutrient composition data
 - Impossible nutrient combinations
 
+## Deployment
+
+### Local Development
+```bash
+uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+### Production Deployment (Render)
+
+#### Option 1: Using render.yaml (Recommended)
+1. Connect your GitHub repository to Render
+2. Render will automatically detect `render.yaml` and deploy
+
+#### Option 2: Manual Configuration
+1. Create a new Web Service on Render
+2. Connect your GitHub repository
+3. Use these settings:
+   - **Build Command**: `pip install -r requirements.txt`
+   - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+
+### Environment Variables
+- `ENVIRONMENT`: Application environment (development/production)
+- `ALLOWED_ORIGINS`: CORS allowed origins
+- `LOG_LEVEL`: Logging level
+
+## Configuration
+
+### Strategy Configuration
+- `BALANCED_COST_WEIGHT`: Weight for cost in balanced strategy (default: 0.7)
+- `BALANCED_NUTRIENT_WEIGHT`: Weight for nutrients in balanced strategy (default: 0.3)
+- `NUTRIENT_MAX_RELAXATION`: Constraint relaxation for nutrient_max strategy (default: 0.1)
+
+## Dependencies
+
+- **FastAPI**: Modern, fast web framework for building APIs
+- **PuLP**: Python linear programming library
+- **Pandas**: Data manipulation and analysis
+- **OpenPyXL**: Excel file processing
+- **Pydantic**: Data validation using Python type annotations
+
 ## Production Considerations
 
 - API documentation is disabled in production
 - CORS origins should be configured for security
+- Modular structure supports easy scaling and maintenance
 - File uploads are processed in memory (consider size limits)
 - Linear programming solver may have performance limits with large datasets
+
+## Future Enhancements
+
+The modular architecture supports easy addition of:
+- New optimization strategies
+- Additional file formats
+- Database integration
+- Caching layer
+- Authentication/authorization
+- API versioning
+- Microservices architecture
+
+## License
+
+[Add your license information here]
+
+## Contributing
+
+[Add contribution guidelines here]
