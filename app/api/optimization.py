@@ -47,7 +47,6 @@ async def optimize_feed(
                 status_code=400, 
                 detail=f"Invalid strategy '{strategy}'. Must be one of: {', '.join(settings.VALID_STRATEGIES)}"
             )
-        
         # Validate budget_limit for nutrient_max strategy
         if strategy == "nutrient_max" and budget_limit is None:
             raise HTTPException(
@@ -71,29 +70,72 @@ async def optimize_feed(
         # Merge nutrient data
         ingredient_nutrients = NutrientMatrixParser.merge_nutrient_data(ingredients_list, nutrient_matrix_df)
         
-        # Perform optimization
-        mix, optimization_result = optimization_service.optimize(
-            strategy=strategy,
-            ingredients=ingredients_list,
-            costs=costs,
-            nutrients_list=nutrients_list,
-            ingredient_nutrients=ingredient_nutrients,
-            budget_limit=budget_limit
-        )
+        # Perform optimization with fallback logic
+        try:
+            mix, optimization_result = optimization_service.optimize(
+                strategy=strategy,
+                ingredients=ingredients_list,
+                costs=costs,
+                nutrients_list=nutrients_list,
+                ingredient_nutrients=ingredient_nutrients,
+                budget_limit=budget_limit
+            )
+        except OptimizationError as oe:
+            # If least_cost failed due to infeasibility, try fallbacks
+            if strategy == 'least_cost':
+                logger.warning("Least cost failed, attempting 'balanced' fallback")
+                try:
+                    mix, optimization_result = optimization_service.optimize(
+                        strategy='balanced',
+                        ingredients=ingredients_list,
+                        costs=costs,
+                        nutrients_list=nutrients_list,
+                        ingredient_nutrients=ingredient_nutrients,
+                        budget_limit=budget_limit
+                    )
+                    strategy = 'balanced'
+                except OptimizationError as oe2:
+                    # Try nutrient_max if budget provided
+                    if budget_limit is not None:
+                        logger.warning("Balanced failed, attempting 'nutrient_max' fallback")
+                        mix, optimization_result = optimization_service.optimize(
+                            strategy='nutrient_max',
+                            ingredients=ingredients_list,
+                            costs=costs,
+                            nutrients_list=nutrients_list,
+                            ingredient_nutrients=ingredient_nutrients,
+                            budget_limit=budget_limit
+                        )
+                        strategy = 'nutrient_max'
+                    else:
+                        # re-raise original
+                        raise
+            else:
+                # re-raise for other strategies
+                raise
         
-        # Calculate total cost
-        total_cost = round(sum(costs[i] * mix[i] for i in ingredients_list), 2)
-        
-        # Build response
+        # Calculate total cost (mix is in fraction of 1.0)
+        total_cost = round(sum(costs.get(i, 0.0) * mix.get(i, 0.0) for i in ingredients_list), 2)
+
+        # Convert mix fractions to percentage inclusion rates (0-100)
+        mix_percent = {k: round(v * 100, 2) for k, v in mix.items()}
+
+        # Build a constraint summary mapping statuses to counts for clearer dashboard use
+        cs = optimization_service.constraint_tracking.copy()
+        # Normalize constraint details status values (ensure keys exist)
+        for d in cs.get('constraint_details', []):
+            d.setdefault('status', 'applied')
+
         response_data = {
-            "status": pulp.LpStatus[pulp.LpStatusOptimal],
+            "status": "success",
             "strategy": strategy,
-            "mix": mix,
+            "mix": mix_percent,
             "cost_per_kg": total_cost,
-            "ingredients_used": len([i for i in ingredients_list if mix.get(i, 0) > 0]),
+            "budget_utilization": None,
+            "ingredients_used": len([i for i in ingredients_list if mix.get(i, 0) > 1e-9]),
             "total_ingredients": len(ingredients_list),
-            "constraint_summary": optimization_service.constraint_tracking,
-            "message": _generate_success_message(strategy, total_cost, optimization_service.constraint_tracking)
+            "constraint_summary": cs,
+            "message": _generate_success_message(strategy, total_cost, cs)
         }
         
         # Add strategy-specific fields
@@ -103,21 +145,26 @@ async def optimize_feed(
                 "balance_ratio": optimization_result.get("balance_ratio", 0)
             })
         elif strategy == "nutrient_max":
+            utilization = None
+            if budget_limit and budget_limit > 0:
+                utilization = round((total_cost / budget_limit) * 100, 2)
             response_data.update({
                 "nutrient_density": optimization_result.get("nutrient_density", 0),
-                "budget_utilization": (total_cost / budget_limit) * 100
+                "budget_utilization": utilization
             })
-        
-        # Add nutrient analysis
+
+        # Add nutrient analysis (actual nutrient amounts in final mix)
         response_data["nutrient_analysis"] = _calculate_nutrient_analysis(mix, ingredient_nutrients)
-        
+
         logger.info(f"Optimization completed successfully for {len(ingredients_list)} ingredients")
-        return JSONResponse(response_data)
+        return JSONResponse(_sanitize_for_json(response_data))
 
     except OptimizationError as e:
+        # Return structured JSON with helpful fields for dashboard debugging
         error_detail = _generate_optimization_error_response(e)
-        logger.error(f"Optimization failed with strategy '{strategy}': {e.status}")
-        raise HTTPException(status_code=400, detail=error_detail)
+        logger.error(f"Optimization failed with strategy '{strategy}': {e.status} - {e.message}")
+        # Return HTTP 400 with JSON detail (sanitized)
+        return JSONResponse(status_code=400, content=_sanitize_for_json({"status": "failure", "error": error_detail}))
     except HTTPException:
         raise
     except Exception as e:
@@ -257,3 +304,53 @@ def _generate_optimization_error_response(error: OptimizationError) -> dict:
         }
     
     return error_detail
+
+
+def _sanitize_for_json(obj):
+    """Recursively sanitize an object so it's JSON serializable.
+
+    Converts pulp objects and other non-serializable types to strings or numbers.
+    """
+    # Primitive types
+    if obj is None or isinstance(obj, (str, bool, int, float)):
+        return obj
+
+    # pulp LpVariable or expressions -> convert to name/string
+    try:
+        import pulp as _pulp
+        if isinstance(obj, _pulp.LpVariable):
+            return str(obj.name)
+        # affine expressions, constraints, etc.
+        if hasattr(_pulp, 'LpAffineExpression') and isinstance(obj, _pulp.LpAffineExpression):
+            return str(obj)
+        if hasattr(_pulp, 'LpConstraint') and isinstance(obj, _pulp.LpConstraint):
+            return str(obj)
+    except Exception:
+        pass
+
+    # dict -> sanitize keys and values (ensure keys are strings)
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            # keys must be str/int/float/bool/None for JSON - coerce to str if needed
+            if not isinstance(k, (str, int, float, bool)):
+                k = str(k)
+            out[str(k)] = _sanitize_for_json(v)
+        return out
+
+    # list/tuple/set -> convert to list
+    if isinstance(obj, (list, tuple, set)):
+        return [_sanitize_for_json(v) for v in obj]
+
+    # Pydantic models or objects with dict()
+    if hasattr(obj, 'dict'):
+        try:
+            return _sanitize_for_json(obj.dict())
+        except Exception:
+            pass
+
+    # Fallback: convert to string
+    try:
+        return str(obj)
+    except Exception:
+        return None

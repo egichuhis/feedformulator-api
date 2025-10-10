@@ -200,6 +200,27 @@ uvicorn main:app --reload --host 127.0.0.1 --port 8000
 - **OpenPyXL**: Excel file processing
 - **Pydantic**: Data validation using Python type annotations
 
+## Tests
+
+There are pytest tests that validate the Excel parsers and run a small end-to-end optimization using the sample files in `app/testfiles`.
+
+To run tests (from project root):
+
+```bash
+# create and activate a virtualenv, if needed
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install pytest
+pytest -q
+```
+
+If you want only parser tests:
+
+```bash
+pytest -q tests/test_parsers.py
+```
+
 ## Production Considerations
 
 - API documentation is disabled in production

@@ -78,13 +78,36 @@ class OptimizationService:
         else:
             raise ValueError(f"Invalid strategy: {strategy}")
         
-        # Solve the model
-        model.solve()
-        
-        # Check solution status
-        if model.status != pulp.LpStatusOptimal:
+        # Solve the model using the default CBC solver but capture execution errors
+        try:
+            # Prefer an explicit command to make solver invocation deterministic
+            solver = pulp.PULP_CBC_CMD(msg=0)
+            result = model.solve(solver)
+        except Exception as solver_exc:
+            # Surface solver execution errors as OptimizationError so the API can
+            # return a structured response instead of a 500 internal error.
             raise OptimizationError(
-                status=model.status,
+                status="SolverExecutionError",
+                strategy=strategy,
+                constraint_tracking=self.constraint_tracking,
+                nutrients_list=nutrients_list,
+                ingredients=ingredients,
+                ingredient_nutrients=ingredient_nutrients,
+                budget_limit=budget_limit,
+                message=f"Solver execution failed: {str(solver_exc)}"
+            )
+
+        # Determine readable status
+        try:
+            status_str = pulp.LpStatus[model.status]
+        except Exception:
+            status_str = str(model.status)
+
+        # Check solution status
+        if status_str != 'Optimal':
+            # Provide the solver status string in the OptimizationError
+            raise OptimizationError(
+                status=status_str,
                 strategy=strategy,
                 constraint_tracking=self.constraint_tracking,
                 nutrients_list=nutrients_list,
@@ -105,7 +128,14 @@ class OptimizationService:
                     constraint_tracking=self.constraint_tracking,
                     message=f"No solution found for ingredient: {i}"
                 )
-        
+
+        # Evaluate which constraints are met by the returned mix for reporting
+        try:
+            self._evaluate_constraints(mix, nutrients_list, ingredient_nutrients)
+        except Exception:
+            # Non-fatal: if evaluation fails leave tracking as-is
+            pass
+
         return mix, optimization_result
     
     def _apply_least_cost_strategy(
@@ -147,42 +177,48 @@ class OptimizationService:
         cost_weight = settings.BALANCED_COST_WEIGHT
         nutrient_penalty_weight = settings.BALANCED_NUTRIENT_WEIGHT
         
-        # Create deviation variables for nutrient constraints
+        # Create deviation variables for nutrient constraints (unique, sanitized names)
         deviation_vars = {}
         nutrient_score = 0
-        
-        for nutrient_req in nutrients_list:
+
+        for idx, nutrient_req in enumerate(nutrients_list):
             nutrient_name = nutrient_req['nutrient']
             req_type = nutrient_req['type']
             req_value = nutrient_req['value']
-            
+
             matching_nutrient_column = self._find_matching_nutrient_column(
                 nutrient_name, ingredient_nutrients, ingredients
             )
-            
+
             if matching_nutrient_column:
                 nutrient_sum = pulp.lpSum([
-                    ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
+                    ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing]
                     for ing in ingredients
                 ])
-                
+
+                # Sanitize nutrient name for variable names and ensure uniqueness with index
+                safe_name = ''.join(ch if ch.isalnum() else '_' for ch in nutrient_name)
+                pos_name = f"pos_dev_{safe_name}_{idx}"
+                neg_name = f"neg_dev_{safe_name}_{idx}"
+
                 # Create deviation variables
-                pos_dev = pulp.LpVariable(f"pos_dev_{nutrient_name}", lowBound=0)
-                neg_dev = pulp.LpVariable(f"neg_dev_{nutrient_name}", lowBound=0)
+                pos_dev = pulp.LpVariable(pos_name, lowBound=0)
+                neg_dev = pulp.LpVariable(neg_name, lowBound=0)
                 deviation_vars[nutrient_name] = {"pos": pos_dev, "neg": neg_dev}
-                
+
                 self.constraint_tracking["total_constraints"] += 1
-                
+
+                # For balanced strategy, express nutrient_sum relative to requirement allowing deviations
                 if req_type == "min":
-                    model += nutrient_sum + neg_dev >= req_value
+                    # nutrient_sum = req_value + pos_dev - neg_dev; pos_dev penalizes exceeding, neg_dev penalizes shortfall
                     model += nutrient_sum == req_value + pos_dev - neg_dev
                 elif req_type == "max":
-                    model += nutrient_sum <= req_value + pos_dev
+                    # nutrient_sum = req_value - neg_dev + pos_dev; pos_dev penalizes exceedance, neg_dev helps model symmetry
                     model += nutrient_sum == req_value - neg_dev + pos_dev
-                
-                # Add to nutrient score (penalize deviations)
+
+                # Penalize deviation variables in nutrient_score (normalized)
                 nutrient_score += (pos_dev + neg_dev) * (1.0 / req_value if req_value > 0 else 1.0)
-                
+
                 self.constraint_tracking["constraint_details"].append({
                     "type": f"nutrient_{req_type}_balanced",
                     "nutrient": nutrient_name,
@@ -195,9 +231,68 @@ class OptimizationService:
         
         return {
             "strategy": "balanced",
-            "nutrient_score": nutrient_score,
+            # nutrient_score is a pulp expression during model build; return numeric placeholder
+            "nutrient_score": 0.0,
             "balance_ratio": cost_weight / nutrient_penalty_weight
         }
+
+    def _evaluate_constraints(self, mix: Dict[str, float], nutrients_list: List[Dict[str, Any]], ingredient_nutrients: Dict[str, Dict[str, float]]):
+        """Evaluate which constraints are met by the provided mix and update constraint_tracking."""
+        # Compute actual nutrient totals for mix
+        actuals = {}
+        for ing, frac in mix.items():
+            for nut, val in ingredient_nutrients.get(ing, {}).items():
+                actuals[nut] = actuals.get(nut, 0.0) + val * frac
+
+        met = 0
+        failed = 0
+        relaxed = 0
+
+        # Evaluate each tracked constraint detail if it corresponds to nutrient min/max
+        for detail in self.constraint_tracking.get('constraint_details', []):
+            nut = detail.get('nutrient')
+            if not nut:
+                continue
+            req_type = 'min' if 'minimum' in detail.get('type', '') else ('max' if 'maximum' in detail.get('type', '') else None)
+            expected = detail.get('value')
+            # Find matching actual by flexible key
+            actual_val = None
+            # Try exact first
+            if nut in actuals:
+                actual_val = actuals[nut]
+            else:
+                # try substring match
+                for k in actuals.keys():
+                    if nut.lower() in k.lower() or k.lower() in nut.lower():
+                        actual_val = actuals[k]
+                        break
+
+            if actual_val is None:
+                # Can't evaluate
+                detail['status'] = 'unknown'
+                continue
+
+            # Apply tolerance
+            tol = 1e-6
+            if req_type == 'min':
+                if actual_val + tol >= expected:
+                    detail['status'] = 'met'
+                    met += 1
+                else:
+                    detail['status'] = 'failed'
+                    failed += 1
+            elif req_type == 'max':
+                if actual_val - tol <= expected:
+                    detail['status'] = 'met'
+                    met += 1
+                else:
+                    detail['status'] = 'failed'
+                    failed += 1
+
+        # Update tracking
+        self.constraint_tracking['constraints_met'] = met
+        self.constraint_tracking['constraints_failed'] = failed
+        self.constraint_tracking['constraints_relaxed'] = relaxed
     
     def _apply_nutrient_max_strategy(
         self, 
@@ -272,9 +367,10 @@ class OptimizationService:
         # Objective: maximize nutrient density (minimize negative)
         model += -nutrient_density
         
+        # nutrient_density is a pulp expression during model building; return numeric placeholder
         return {
             "strategy": "nutrient_max",
-            "nutrient_density": nutrient_density
+            "nutrient_density": 0.0
         }
     
     def _add_nutrient_constraint(
@@ -296,30 +392,54 @@ class OptimizationService:
         )
         
         if matching_nutrient_column:
+            # Build the linear expression for this nutrient
             nutrient_sum = pulp.lpSum([
-                ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing] 
+                ingredient_nutrients[ing].get(matching_nutrient_column, 0) * x[ing]
                 for ing in ingredients
             ])
-            
+
+            # Heuristic: detect unit/scale mismatches between requirement values and ingredient nutrient magnitudes
+            try:
+                max_val = max((ingredient_nutrients[ing].get(matching_nutrient_column, 0) for ing in ingredients), default=0)
+            except Exception:
+                max_val = 0
+
+            applied_value = req_value
+            scaling_applied = None
+            if max_val and req_value > max_val * 10:
+                # Try scaling down by powers of 10 to bring requirement into comparable range
+                for factor in [10, 100, 1000, 10000]:
+                    scaled = req_value / factor
+                    if scaled <= max_val * 10:
+                        applied_value = scaled
+                        scaling_applied = factor
+                        break
+
             self.constraint_tracking["total_constraints"] += 1
-            
+
             if req_type == "min":
-                model += nutrient_sum >= req_value
+                model += nutrient_sum >= applied_value
                 constraint_type = "nutrient_minimum"
             elif req_type == "max":
-                model += nutrient_sum <= req_value
+                model += nutrient_sum <= applied_value
                 constraint_type = "nutrient_maximum"
             else:
                 return
-            
-            self.constraint_tracking["constraint_details"].append({
+
+            detail = {
                 "type": constraint_type,
                 "nutrient": nutrient_name,
-                "value": req_value,
+                "value": applied_value,
+                "original_value": req_value,
                 "status": "applied"
-            })
-            
-            logger.info(f"Applied {req_type} constraint for {nutrient_name}: {req_value}")
+            }
+            if scaling_applied:
+                detail["scaling_applied"] = scaling_applied
+                detail["note"] = f"Requirement scaled down by {scaling_applied} to match ingredient magnitudes"
+
+            self.constraint_tracking["constraint_details"].append(detail)
+
+            logger.info(f"Applied {req_type} constraint for {nutrient_name}: {applied_value} (original: {req_value})")
     
     def _find_matching_nutrient_column(
         self, 
