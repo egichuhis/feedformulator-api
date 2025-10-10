@@ -18,6 +18,9 @@ class OptimizationService:
             "constraints_failed": 0,
             "constraint_details": []
         }
+        # temporary storage for model objects needed to compute post-solve metrics
+        self._last_deviation_vars = {}
+        self._last_balance_ratio = None
     
     def optimize(
         self, 
@@ -51,6 +54,10 @@ class OptimizationService:
             "constraint_details": []
         }
         
+        # Reset any per-run temp state
+        self._last_deviation_vars = {}
+        self._last_balance_ratio = None
+
         # Create optimization model
         model_name = f"FeedFormulation_{strategy.replace('_', '').title()}"
         model = pulp.LpProblem(model_name, pulp.LpMinimize)
@@ -129,15 +136,45 @@ class OptimizationService:
                     message=f"No solution found for ingredient: {i}"
                 )
 
-        # Evaluate which constraints are met by the returned mix for reporting
+        # Log ingredient values to help debug narrow selection
         try:
-            self._evaluate_constraints(mix, nutrients_list, ingredient_nutrients)
+            for ing in ingredients:
+                val = x[ing].varValue
+                logger.info(f"Ingredient '{ing}' inclusion: {val}")
         except Exception:
-            # Non-fatal: if evaluation fails leave tracking as-is
             pass
 
-        return mix, optimization_result
-    
+        # Evaluate which constraints are met by the returned mix for reporting and compute nutrient score
+        nutrient_score = None
+        try:
+            nutrient_score = self._evaluate_constraints(mix, nutrients_list, ingredient_nutrients)
+        except Exception:
+            # Non-fatal: if evaluation fails leave tracking as-is
+            nutrient_score = None
+
+        # Build numeric optimization_result for API consumption
+        if isinstance(optimization_result, dict):
+            # ensure we don't leak pulp objects
+            if strategy == 'balanced':
+                optimization_result['nutrient_score'] = round(nutrient_score, 2) if nutrient_score is not None else 0.0
+                optimization_result['balance_ratio'] = self._last_balance_ratio or optimization_result.get('balance_ratio', 0.0)
+            elif strategy == 'nutrient_max':
+                # compute a simple nutrient_density metric from mix if possible
+                try:
+                    density = 0.0
+                    for nutrient_req in nutrients_list:
+                        matching = self._find_matching_nutrient_column(nutrient_req['nutrient'], ingredient_nutrients, ingredients)
+                        if matching:
+                            # weighted sum
+                            weight = 1.0 / nutrient_req['value'] if nutrient_req['value'] > 0 else 1.0
+                            total = sum(ingredient_nutrients.get(ing, {}).get(matching, 0.0) * mix.get(ing, 0.0) for ing in ingredients)
+                            density += total * weight
+                    optimization_result['nutrient_density'] = round(density, 4)
+                except Exception:
+                    optimization_result['nutrient_density'] = optimization_result.get('nutrient_density', 0.0)
+
+            return mix, optimization_result
+
     def _apply_least_cost_strategy(
         self, 
         model, 
@@ -205,6 +242,8 @@ class OptimizationService:
                 pos_dev = pulp.LpVariable(pos_name, lowBound=0)
                 neg_dev = pulp.LpVariable(neg_name, lowBound=0)
                 deviation_vars[nutrient_name] = {"pos": pos_dev, "neg": neg_dev}
+                # store names for post-solve retrieval
+                self._last_deviation_vars[nutrient_name] = (pos_dev, neg_dev)
 
                 self.constraint_tracking["total_constraints"] += 1
 
@@ -223,17 +262,17 @@ class OptimizationService:
                     "type": f"nutrient_{req_type}_balanced",
                     "nutrient": nutrient_name,
                     "value": req_value,
+                    "direction": 'min' if req_type == 'min' else 'max',
                     "status": "applied_with_deviation"
                 })
         
         # Combined objective: minimize cost + nutrient deviation penalty
         model += pulp.lpSum([costs[i] * x[i] for i in ingredients]) * cost_weight + nutrient_score * nutrient_penalty_weight
-        
+        self._last_balance_ratio = cost_weight / nutrient_penalty_weight
         return {
             "strategy": "balanced",
-            # nutrient_score is a pulp expression during model build; return numeric placeholder
             "nutrient_score": 0.0,
-            "balance_ratio": cost_weight / nutrient_penalty_weight
+            "balance_ratio": self._last_balance_ratio
         }
 
     def _evaluate_constraints(self, mix: Dict[str, float], nutrients_list: List[Dict[str, Any]], ingredient_nutrients: Dict[str, Dict[str, float]]):
@@ -293,6 +332,30 @@ class OptimizationService:
         self.constraint_tracking['constraints_met'] = met
         self.constraint_tracking['constraints_failed'] = failed
         self.constraint_tracking['constraints_relaxed'] = relaxed
+
+        # Ensure constraint_details entries have normalized keys for expected fields
+        for d in self.constraint_tracking.get('constraint_details', []):
+            d.setdefault('status', 'applied')
+            # Normalize value field
+            if 'value' not in d and 'relaxed_value' in d:
+                d['value'] = d.get('relaxed_value')
+            if 'direction' not in d:
+                # infer direction from type if possible
+                t = d.get('type', '')
+                if 'min' in t:
+                    d['direction'] = 'min'
+                elif 'max' in t:
+                    d['direction'] = 'max'
+                else:
+                    d['direction'] = None
+
+        # Compute a simple nutrient score (0-100) based on met vs failed constraints
+        total_scored = met + failed
+        if total_scored == 0:
+            score = 0.0
+        else:
+            score = (met / float(total_scored)) * 100.0
+        return round(score, 2)
     
     def _apply_nutrient_max_strategy(
         self, 
@@ -349,6 +412,7 @@ class OptimizationService:
                         "nutrient": nutrient_name,
                         "original_value": req_value,
                         "relaxed_value": relaxed_min,
+                        "direction": 'min',
                         "status": "relaxed"
                     })
                 elif req_type == "max":
@@ -359,6 +423,7 @@ class OptimizationService:
                         "nutrient": nutrient_name,
                         "original_value": req_value,
                         "relaxed_value": relaxed_max,
+                        "direction": 'max',
                         "status": "relaxed"
                     })
                 

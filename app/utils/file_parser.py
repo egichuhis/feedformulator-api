@@ -356,22 +356,34 @@ class NutrientMatrixParser:
             # Get nutrient columns
             nutrient_columns = [col for col in nutrient_matrix_df.columns if col != 'Ingredient']
             
-            # Initialize ingredient nutrients dictionary
+            # Initialize ingredient nutrients dictionary with all nutrient columns set to 0.0
+            nutrient_columns = [col for col in nutrient_matrix_df.columns if col != 'Ingredient']
             ingredient_nutrients = {}
             for ingredient in ingredients:
-                ingredient_nutrients[ingredient] = {}
+                ingredient_nutrients[ingredient] = {col: 0.0 for col in nutrient_columns}
             
             # Merge nutrient data
             for _, row in nutrient_matrix_clean.iterrows():
                 matrix_ingredient = row['Ingredient']
                 
-                # Find matching ingredient (case-insensitive)
+                # Find matching ingredient using normalized comparison (case-insensitive, strip punctuation/spaces)
+                def normalize_name(s: str) -> str:
+                    import re
+                    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+                normalized_matrix = normalize_name(matrix_ingredient)
                 matching_ingredient = None
                 for ing in ingredients:
-                    if ing.lower() == matrix_ingredient.lower():
+                    if normalize_name(ing) == normalized_matrix:
                         matching_ingredient = ing
                         break
-                
+                # If exact normalized match not found, try substring/token overlap
+                if not matching_ingredient:
+                    for ing in ingredients:
+                        if normalized_matrix in normalize_name(ing) or normalize_name(ing) in normalized_matrix:
+                            matching_ingredient = ing
+                            break
+
                 if matching_ingredient:
                     # Store nutrient values for this ingredient
                     for nutrient in nutrient_columns:
@@ -380,8 +392,10 @@ class NutrientMatrixParser:
                             ingredient_nutrients[matching_ingredient][nutrient] = value
                         except (ValueError, TypeError):
                             ingredient_nutrients[matching_ingredient][nutrient] = 0.0
+                else:
+                    logger.debug(f"No matching ingredient for nutrient matrix row: '{matrix_ingredient}'")
             
-            matched_ingredients = len([ing for ing in ingredients if ingredient_nutrients[ing]])
+            matched_ingredients = len([ing for ing in ingredients if any(v != 0.0 for v in ingredient_nutrients[ing].values())])
             logger.info(f"Successfully merged nutrient data for {matched_ingredients} ingredients")
             
             return ingredient_nutrients
