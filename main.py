@@ -36,6 +36,16 @@ app.include_router(api_router)
 
 # Legacy redirects removed — use the versioned API under /api/v1/ for docs and endpoints.
 
+
+@app.get("/health", include_in_schema=False)
+async def legacy_health_check():
+    """Lightweight health check at legacy path for platform health probes.
+
+    This exists to support deployment platforms (Render) that probe `/health`.
+    The versioned health endpoint is available at `/api/v1/health`.
+    """
+    return {"status": "healthy", "service": "feed-formulator-api"}
+
 # Log application startup
 logger.info(f"Starting {settings.API_TITLE} v{settings.API_VERSION}")
 logger.info(f"Environment: {settings.ENVIRONMENT}")
