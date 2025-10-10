@@ -34,18 +34,11 @@ The API will be available at `http://localhost:8000` with interactive documentat
 
 ## API Endpoints
 
-### Legacy Endpoints (Backward Compatible)
-- `GET /` - Root endpoint with health status
-- `GET /health` - Health check endpoint for monitoring
-- `GET /docs` - Interactive API documentation (Swagger UI)
-- `POST /optimize` - Optimize feed formulation with multiple strategies
-- `POST /debug-sheets` - Debug Excel file parsing
-- `POST /analyze-constraints` - Analyze constraints for potential infeasibility issues
-- `POST /optimize-relaxed` - Optimize with relaxed constraints
+All endpoints are available under the versioned API prefix `/api/v1/`.
 
-### New API Endpoints (`/api/v1/`)
 - `GET /api/v1/` - Root endpoint with health status
 - `GET /api/v1/health` - Health check endpoint for monitoring
+- `GET /api/v1/docs` - Interactive API documentation (Swagger UI) when running in DEBUG mode
 - `POST /api/v1/optimize` - Optimize feed formulation with enhanced features
 - `POST /api/v1/debug-sheets` - Debug Excel file parsing
 - `POST /api/v1/analyze-constraints` - Analyze constraints for potential infeasibility issues
@@ -94,7 +87,7 @@ Excel file with columns:
 
 ### Basic Optimization (Least Cost)
 ```bash
-curl -X POST "http://localhost:8000/optimize" \
+curl -X POST "http://localhost:8000/api/v1/optimize" \
   -F "ingredients=@ingredients.xlsx" \
   -F "requirements=@requirements.xlsx" \
   -F "nutrient_matrix=@nutrient_matrix.xlsx" \
@@ -103,7 +96,7 @@ curl -X POST "http://localhost:8000/optimize" \
 
 ### Balanced Optimization
 ```bash
-curl -X POST "http://localhost:8000/optimize" \
+curl -X POST "http://localhost:8000/api/v1/optimize" \
   -F "ingredients=@ingredients.xlsx" \
   -F "requirements=@requirements.xlsx" \
   -F "nutrient_matrix=@nutrient_matrix.xlsx" \
@@ -112,7 +105,7 @@ curl -X POST "http://localhost:8000/optimize" \
 
 ### Nutrient Maximization with Budget
 ```bash
-curl -X POST "http://localhost:8000/optimize" \
+curl -X POST "http://localhost:8000/api/v1/optimize" \
   -F "ingredients=@ingredients.xlsx" \
   -F "requirements=@requirements.xlsx" \
   -F "nutrient_matrix=@nutrient_matrix.xlsx" \

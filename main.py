@@ -14,8 +14,9 @@ app = FastAPI(
     title=settings.API_TITLE,
     description=settings.API_DESCRIPTION,
     version=settings.API_VERSION,
-    docs_url="/docs" if settings.DEBUG else None,
-    redoc_url="/redoc" if settings.DEBUG else None
+    # Serve API documentation under the new API prefix instead of legacy '/docs'
+    docs_url=("/api/v1/docs" if settings.DEBUG else None),
+    redoc_url=("/api/v1/redoc" if settings.DEBUG else None)
 )
 
 # Add CORS middleware
@@ -30,41 +31,10 @@ app.add_middleware(
 # Include API routes
 app.include_router(api_router)
 
-# Add root endpoint for backward compatibility
-@app.get("/")
-async def root():
-    """Root endpoint - health check"""
-    return {"message": "Feed Formulator API is running", "status": "healthy"}
+# Legacy endpoints removed. Use the versioned API under /api/v1/ instead.
 
-@app.get("/health")
-async def health_check():
-    """Health check endpoint for Render"""
-    return {"status": "healthy", "service": "feed-formulator-api"}
 
-# Add legacy endpoints for backward compatibility
-@app.post("/optimize")
-async def optimize_feed_legacy(*args, **kwargs):
-    """Legacy optimize endpoint - redirects to new API"""
-    from app.api.optimization import optimize_feed
-    return await optimize_feed(*args, **kwargs)
-
-@app.post("/debug-sheets")
-async def debug_sheets_legacy(*args, **kwargs):
-    """Legacy debug endpoint - redirects to new API"""
-    from app.api.debug import debug_sheets
-    return await debug_sheets(*args, **kwargs)
-
-@app.post("/analyze-constraints")
-async def analyze_constraints_legacy(*args, **kwargs):
-    """Legacy analyze endpoint - redirects to new API"""
-    from app.api.debug import analyze_constraints
-    return await analyze_constraints(*args, **kwargs)
-
-@app.post("/optimize-relaxed")
-async def optimize_feed_relaxed_legacy(*args, **kwargs):
-    """Legacy relaxed optimize endpoint - redirects to new API"""
-    from app.api.optimization import optimize_feed_relaxed
-    return await optimize_feed_relaxed(*args, **kwargs)
+# Legacy redirects removed — use the versioned API under /api/v1/ for docs and endpoints.
 
 # Log application startup
 logger.info(f"Starting {settings.API_TITLE} v{settings.API_VERSION}")
