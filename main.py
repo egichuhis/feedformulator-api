@@ -36,6 +36,9 @@ app.include_router(api_router)
 
 # Legacy redirects removed — use the versioned API under /api/v1/ for docs and endpoints.
 
+
+# Legacy /health probe removed. Platforms should use `/api/v1/health` as configured in render.yaml.
+
 # Log application startup
 logger.info(f"Starting {settings.API_TITLE} v{settings.API_VERSION}")
 logger.info(f"Environment: {settings.ENVIRONMENT}")
