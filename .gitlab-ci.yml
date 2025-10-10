@@ -1,0 +1,13 @@
+stages:
+  - test
+
+smoke_test:
+  stage: test
+  image: python:3.11
+  script:
+    - python -m pip install --upgrade pip
+    - pip install -r requirements.txt
+    - python -c "import main; print('SMOKE: main imported successfully')"
+  only:
+    - merge_requests
+    - branches
