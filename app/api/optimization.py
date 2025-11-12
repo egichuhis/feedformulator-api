@@ -26,7 +26,8 @@ async def optimize_feed(
     requirements: UploadFile = File(...),
     nutrient_matrix: UploadFile = File(...),
     strategy: str = Query(default="least_cost", description="Optimization strategy"),
-    budget_limit: Optional[float] = Query(default=None, description="Budget limit for nutrient_max strategy")
+    budget_limit: Optional[float] = Query(default=None, description="Budget limit for nutrient_max strategy"),
+    allow_fallback: bool = Query(default=False, description="If true, allow fallback strategies when the requested strategy fails")
 ):
     """
     Optimize feed formulation using multiple strategies.
@@ -63,12 +64,22 @@ async def optimize_feed(
                    (f" (Budget limit: {budget_limit})" if budget_limit else ""))
         
         # Parse files
-        ingredients_list, costs = IngredientsParser.parse_ingredients(ingredients.file)
+        ingredients_list, costs, ingredient_meta = IngredientsParser.parse_ingredients(ingredients.file)
         nutrients_list = RequirementsParser.parse_requirements(requirements.file)
         nutrient_matrix_df, nutrient_columns = NutrientMatrixParser.parse_nutrient_matrix(nutrient_matrix.file)
         
         # Merge nutrient data
         ingredient_nutrients = NutrientMatrixParser.merge_nutrient_data(ingredients_list, nutrient_matrix_df)
+
+        # Basic validation: ensure we have requirements and some nutrient mapping
+        logger.info(f"Parsed {len(nutrients_list)} nutrient requirements and nutrient matrix with {len(ingredient_nutrients)} ingredient entries")
+        if not nutrients_list:
+            raise HTTPException(status_code=400, detail="No nutrient requirements found in requirements file")
+
+        matched_count = len([ing for ing in ingredients_list if any(v != 0.0 for v in ingredient_nutrients.get(ing, {}).values())])
+        logger.info(f"Ingredients with nutrient data: {matched_count}/{len(ingredients_list)}")
+        if matched_count == 0:
+            raise HTTPException(status_code=400, detail="No ingredients in NutrientMatrix matched the Ingredients file; check naming and headers")
         
         # Perform optimization with fallback logic
         try:
@@ -78,10 +89,16 @@ async def optimize_feed(
                 costs=costs,
                 nutrients_list=nutrients_list,
                 ingredient_nutrients=ingredient_nutrients,
+                ingredient_meta=ingredient_meta,
                 budget_limit=budget_limit
             )
         except OptimizationError as oe:
-            # If least_cost failed due to infeasibility, try fallbacks
+            # If fallback not allowed, re-raise so caller sees the error
+            if not allow_fallback:
+                logger.error(f"Strategy '{strategy}' failed and fallback not allowed: {oe.message}")
+                raise
+
+            # If fallback allowed, try fallbacks in order
             if strategy == 'least_cost':
                 logger.warning("Least cost failed, attempting 'balanced' fallback")
                 try:
@@ -126,18 +143,26 @@ async def optimize_feed(
         for d in cs.get('constraint_details', []):
             d.setdefault('status', 'applied')
 
+        # Compute budget utilization if budget provided
+        utilization = None
+        if budget_limit and budget_limit > 0:
+            try:
+                utilization = round((total_cost / budget_limit) * 100, 2)
+            except Exception:
+                utilization = None
+
         response_data = {
             "status": "success",
             "strategy": strategy,
             "mix": mix_percent,
             "cost_per_kg": total_cost,
-            "budget_utilization": None,
+            "budget_utilization": utilization,
             "ingredients_used": len([i for i in ingredients_list if mix.get(i, 0) > 1e-9]),
             "total_ingredients": len(ingredients_list),
             "constraint_summary": cs,
             "message": _generate_success_message(strategy, total_cost, cs)
         }
-        
+
         # Add strategy-specific fields
         if strategy == "balanced":
             response_data.update({
@@ -145,9 +170,6 @@ async def optimize_feed(
                 "balance_ratio": optimization_result.get("balance_ratio", 0)
             })
         elif strategy == "nutrient_max":
-            utilization = None
-            if budget_limit and budget_limit > 0:
-                utilization = round((total_cost / budget_limit) * 100, 2)
             response_data.update({
                 "nutrient_density": optimization_result.get("nutrient_density", 0),
                 "budget_utilization": utilization

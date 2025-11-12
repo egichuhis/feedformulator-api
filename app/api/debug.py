@@ -139,7 +139,7 @@ async def analyze_constraints(
         
         # Parse files (simplified version for analysis)
         try:
-            ingredients_list, _ = IngredientsParser.parse_ingredients(ingredients.file)
+            ingredients_list, _, _ = IngredientsParser.parse_ingredients(ingredients.file)
         except Exception as e:
             logger.error(f"Error parsing ingredients for analysis: {str(e)}")
             ingredients_list = []

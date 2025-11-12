@@ -29,6 +29,7 @@ class OptimizationService:
         costs: Dict[str, float],
         nutrients_list: List[Dict[str, Any]],
         ingredient_nutrients: Dict[str, Dict[str, float]],
+        ingredient_meta: Optional[Dict[str, Dict[str, float]]] = None,
         budget_limit: Optional[float] = None
     ) -> Tuple[Dict[str, float], Dict[str, Any]]:
         """
@@ -66,6 +67,54 @@ class OptimizationService:
         # Add base constraint: total must equal 1 (100%)
         model += pulp.lpSum([x[i] for i in ingredients]) == 1
         self.constraint_tracking["total_constraints"] += 1
+
+        # Apply per-ingredient max inclusion constraints if provided (as fraction 0-1)
+        try:
+            if ingredient_meta:
+                max_inc_map = ingredient_meta.get('max_inclusion', {}) or {}
+                avail_map = ingredient_meta.get('available_qty', {}) or {}
+                for ing in ingredients:
+                    if ing not in x:
+                        continue
+                    mv = None
+                    if ing in max_inc_map:
+                        try:
+                            mv = float(max_inc_map.get(ing))
+                            if mv > 1:
+                                mv = mv / 100.0
+                        except Exception:
+                            mv = None
+
+                    # If available quantity is provided and less than 1.0, interpret as max fraction per kg
+                    av = None
+                    if ing in avail_map:
+                        try:
+                            av = float(avail_map.get(ing))
+                        except Exception:
+                            av = None
+                    # If av is meaningful and < 1, use it to tighten mv
+                    applied_mv = mv
+                    if av is not None and av < 1.0:
+                        # av is a fraction of 1 kg (e.g., 0.05 means 50g available)
+                        if applied_mv is None:
+                            applied_mv = av
+                        else:
+                            applied_mv = min(applied_mv, av)
+
+                    if applied_mv is not None:
+                        model += x[ing] <= applied_mv
+                        self.constraint_tracking['total_constraints'] += 1
+                        self.constraint_tracking['constraint_details'].append({
+                            'type': 'max_inclusion',
+                            'nutrient': None,
+                            'ingredient': ing,
+                            'value': applied_mv,
+                            'direction': 'max',
+                            'status': 'applied',
+                            'note': ('applied via available_qty' if (av is not None and av < 1.0) else 'applied via max_inclusion')
+                        })
+        except Exception:
+            pass
         
         # Apply strategy-specific optimization
         if strategy == "least_cost":

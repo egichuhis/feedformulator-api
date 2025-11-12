@@ -11,7 +11,7 @@ BASE = Path('app/testfiles')
 
 
 def test_parse_ingredients_sample():
-    ings, costs = file_parser.IngredientsParser.parse_ingredients(str(BASE/'Ingredients.xlsx'))
+    ings, costs, meta = file_parser.IngredientsParser.parse_ingredients(str(BASE/'Ingredients.xlsx'))
     assert isinstance(ings, list)
     assert len(ings) >= 5
     assert 'Wheat Bran' in ings

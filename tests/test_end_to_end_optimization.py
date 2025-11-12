@@ -12,7 +12,7 @@ BASE = Path('app/testfiles')
 
 
 def test_end_to_end_optimize_least_cost():
-    ings, costs = file_parser.IngredientsParser.parse_ingredients(str(BASE/'Ingredients.xlsx'))
+    ings, costs, meta = file_parser.IngredientsParser.parse_ingredients(str(BASE/'Ingredients.xlsx'))
     reqs = file_parser.RequirementsParser.parse_requirements(str(BASE/'Requirements.xlsx'))
     nm_df, nm_cols = file_parser.NutrientMatrixParser.parse_nutrient_matrix(str(BASE/'NutrientMatrix.xlsx'))
     ingredient_nutrients = file_parser.NutrientMatrixParser.merge_nutrient_data(ings, nm_df)
